@@ -72,13 +72,66 @@ jobs:
           test "$(dpkg-parsechangelog --show-field Version)" = '5.85-4ubuntu0.4~noble1'
 
       - name: Build Canonical packages and run upstream test suite
+        id: build_gate
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/bluez-build"
           cd "$work/bluez-5.85"
           dpkg-buildpackage -us -uc -b -j"$(nproc)"
+          # Read-only capability diagnostics for official mesh crypto test prerequisites.
+          uname -r
+          if test -r /proc/sys/crypto/af_alg_restrict; then
+            printf 'AF_ALG restriction: '
+            cat /proc/sys/crypto/af_alg_restrict
+          fi
+          for module in algif_hash algif_skcipher algif_aead; do
+            printf 'Module policy dry-run: %s\n' "$module"
+            modprobe --dry-run --verbose "$module" || true
+          done
+          python3 - <<'PY'
+          import socket
+          for kind, algorithm in (("hash", "cmac(aes)"), ("skcipher", "ecb(aes)"), ("aead", "ccm(aes)")):
+              try:
+                  with socket.socket(socket.AF_ALG, socket.SOCK_SEQPACKET, 0) as sock:
+                      sock.bind((kind, algorithm))
+                  print(f"AF_ALG {kind}/{algorithm}: available")
+              except OSError as err:
+                  print(f"AF_ALG {kind}/{algorithm}: errno={err.errno} {err.strerror}")
+              except AttributeError:
+                  print(f"AF_ALG {kind}/{algorithm}: Python socket API unavailable")
+          PY
           # Canonical debian/rules disables dh_auto_test; exercise upstream checks explicitly.
-          make -j"$(nproc)" check
+          if make -j"$(nproc)" check; then
+            :
+          else
+            rc=$?
+            # This exact public upstream unit uses published sample data; do not dump environment.
+            if test -f unit/test-mesh-crypto.log; then
+              sed -n '1,160p' unit/test-mesh-crypto.log
+            fi
+            # Diagnostic-only output from successful compile. Never mark it deployable.
+            mkdir -p "$work/diagnostic-artifacts"
+            for name in bluez bluez-obexd bluez-cups libbluetooth3 bluetooth; do
+              shopt -s nullglob
+              matches=( "$work/${name}_5.85-4ubuntu0.4~noble1_"*.deb )
+              test "${#matches[@]}" -eq 1
+              cp -- "${matches[0]}" "$work/diagnostic-artifacts/"
+            done
+            (
+              cd "$work/diagnostic-artifacts"
+              sha256sum -- *.deb > SHA256SUMS
+              printf '%s\n' 'NOT DEPLOYABLE: upstream make check failed; these are diagnostic-only binaries for independent inspection.' > NOT_DEPLOYABLE.txt
+              for package in *.deb; do
+                printf '\n%s\n' "$package"
+                dpkg-deb -f "$package" Package Version Architecture Depends Pre-Depends Breaks Replaces Conflicts
+              done > MANIFEST.txt
+            )
+            if test -f test-suite.log; then
+              grep -E '^# (TOTAL|PASS|SKIP|XFAIL|FAIL|XPASS|ERROR):' test-suite.log >> "$work/diagnostic-artifacts/NOT_DEPLOYABLE.txt" || true
+            fi
+            printf '%s\n' 'test_failed=true' >> "$GITHUB_OUTPUT"
+            exit "$rc"
+          fi
           echo 'Upstream make check: PASS'
           echo 'Canonical bluez-response autopkgtest requires a physical HCI adapter; NOT RUN.'
           mkdir -p "$work/artifacts"
@@ -110,6 +163,16 @@ jobs:
         with:
           name: bluez-noble-amd64-candidates
           path: ${{ runner.temp }}/bluez-build/artifacts/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Upload diagnostic-only packages after test failure (NOT DEPLOYABLE)
+        if: ${{ failure() && steps.build_gate.outputs.test_failed == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bluez-noble-amd64-NOT-DEPLOYABLE-diagnostic
+          path: ${{ runner.temp }}/bluez-build/diagnostic-artifacts/
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
