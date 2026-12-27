@@ -1,0 +1,108 @@
+name: Build BlueZ for Ubuntu 24.04
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bluez-noble
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch authenticated Canonical source and install Noble build dependencies
+        run: |
+          set -euo pipefail
+          test "$(dpkg --print-architecture)" = amd64
+          . /etc/os-release
+          test "$VERSION_CODENAME" = noble
+          work="$RUNNER_TEMP/bluez-build"
+          mkdir -p "$work"
+          cd "$work"
+          keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+          test -s "$keyring"
+          cat > sources.list <<'APT'
+          deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu noble main restricted universe multiverse
+          deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu noble-updates main restricted universe multiverse
+          deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://security.ubuntu.com/ubuntu noble-security main restricted universe multiverse
+          deb-src [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu resolute-updates main
+          deb-src [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://security.ubuntu.com/ubuntu resolute-security main
+          APT
+          apt_opts=(-o "Dir::Etc::sourcelist=$work/sources.list" -o 'Dir::Etc::sourceparts=-' -o 'APT::Get::AllowUnauthenticated=false')
+          sudo apt-get "${apt_opts[@]}" update
+          apt-cache "${apt_opts[@]}" showsrc bluez > source-index.txt
+          grep -Fx 'Version: 5.85-4ubuntu0.4' source-index.txt
+          apt-get "${apt_opts[@]}" source --download-only bluez=5.85-4ubuntu0.4
+          sha256sum -c <<'HASHES'
+          14feca64813b6b3229120e8b5e012b44b6e1537b844c3296baaa86353dd47caa  bluez_5.85-4ubuntu0.4.dsc
+          7516f167f6aaabff9a48eac1515638fd349ecb884d254b558481b02520e7abe8  bluez_5.85.orig.tar.gz
+          a0afe2b92434a5b29147c7dbd2b9508d97a5f2fa4d9a0a98fb063f849ca45509  bluez_5.85-4ubuntu0.4.debian.tar.xz
+          HASHES
+          sudo apt-get "${apt_opts[@]}" -s --no-install-recommends build-dep bluez=5.85-4ubuntu0.4 > deps-plan.txt
+          cat deps-plan.txt
+          if grep -q '^Remv ' deps-plan.txt; then exit 1; fi
+          sudo apt-get "${apt_opts[@]}" --no-install-recommends -y build-dep bluez=5.85-4ubuntu0.4
+          dpkg-source -x bluez_5.85-4ubuntu0.4.dsc bluez-5.85
+          cd bluez-5.85
+          test "$(dpkg-parsechangelog --show-field Version)" = 5.85-4ubuntu0.4
+          dpkg-checkbuilddeps
+          # Packaging-only local version marker; no upstream code or security patches changed.
+          cp debian/changelog "$work/original-changelog"
+          {
+            printf '%s\n\n' 'bluez (5.85-4ubuntu0.4~noble1) noble; urgency=medium'
+            printf '%s\n\n' '  * Rebuild unmodified Canonical security source for Ubuntu 24.04 amd64.'
+            printf ' -- Public build sandbox <build@example.invalid>  %s\n\n' "$(date -Ru)"
+            cat "$work/original-changelog"
+          } > debian/changelog
+          test "$(dpkg-parsechangelog --show-field Version)" = '5.85-4ubuntu0.4~noble1'
+
+      - name: Build Canonical packages and run upstream test suite
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/bluez-build"
+          cd "$work/bluez-5.85"
+          dpkg-buildpackage -us -uc -b -j"$(nproc)"
+          # Canonical debian/rules disables dh_auto_test; exercise upstream checks explicitly.
+          make -j"$(nproc)" check
+          echo 'Upstream make check: PASS'
+          echo 'Canonical bluez-response autopkgtest requires a physical HCI adapter; NOT RUN.'
+          mkdir -p "$work/artifacts"
+          cd "$work"
+          for name in bluez bluez-obexd bluez-cups libbluetooth3 bluetooth bluez-test-tools bluez-test-scripts; do
+            shopt -s nullglob
+            matches=( "${name}_5.85-4ubuntu0.4~noble1_"*.deb )
+            test "${#matches[@]}" -eq 1
+            cp -- "${matches[0]}" artifacts/
+          done
+          cd artifacts
+          sha256sum -- *.deb > SHA256SUMS
+          {
+            printf '%s\n' 'Source: Canonical Ubuntu Resolute security 5.85-4ubuntu0.4; local Noble rebuild, not an Ubuntu Noble supported package.'
+            printf '%s\n' 'Source hashes: dsc 14feca64813b6b3229120e8b5e012b44b6e1537b844c3296baaa86353dd47caa; orig 7516f167f6aaabff9a48eac1515638fd349ecb884d254b558481b02520e7abe8; debian a0afe2b92434a5b29147c7dbd2b9508d97a5f2fa4d9a0a98fb063f849ca45509.'
+            printf '%s\n' 'Upstream make check: PASS. Physical HCI autopkgtest: NOT RUN.'
+            printf '%s\n' 'Installation requires matched package/dependency simulation, private Bluetooth pairing/config backup, a verified prior package, and real hardware tests; never remove bluez to roll back.'
+            for package in *.deb; do
+              printf '\n%s\n' "$package"
+              dpkg-deb -f "$package" Package Version Architecture Depends Pre-Depends Breaks Replaces Conflicts
+              test "$(dpkg-deb -f "$package" Version)" = '5.85-4ubuntu0.4~noble1'
+            done
+          } > MANIFEST.txt
+          cat MANIFEST.txt
+          cat SHA256SUMS
+
+      - name: Upload reproducible package candidates
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bluez-noble-amd64-candidates
+          path: ${{ runner.temp }}/bluez-build/artifacts/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
