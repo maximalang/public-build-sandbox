@@ -50,6 +50,13 @@ jobs:
           cat deps-plan.txt
           if grep -q '^Remv ' deps-plan.txt; then exit 1; fi
           sudo apt-get "${apt_opts[@]}" --no-install-recommends -y build-dep bluez=5.85-4ubuntu0.4
+          # Noble splits the sd-login header from systemd-dev into libsystemd-dev.
+          sudo apt-get "${apt_opts[@]}" -s --no-install-recommends install libsystemd-dev > extra-deps-plan.txt
+          cat extra-deps-plan.txt
+          if grep -q '^Remv ' extra-deps-plan.txt; then exit 1; fi
+          sudo apt-get "${apt_opts[@]}" --no-install-recommends -y install libsystemd-dev
+          test -s /usr/include/systemd/sd-login.h
+          pkg-config --exists libsystemd
           dpkg-source -x bluez_5.85-4ubuntu0.4.dsc bluez-5.85
           cd bluez-5.85
           test "$(dpkg-parsechangelog --show-field Version)" = 5.85-4ubuntu0.4
